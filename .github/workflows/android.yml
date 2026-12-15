@@ -1,0 +1,251 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android.yml'
+      - 'index.html'
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare the Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Wrap the built app for Android
+        run: |
+          mkdir -p www
+          cp index.html www/index.html
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          cat > capacitor.config.ts <<'CFGEOF'
+          import type { CapacitorConfig } from '@capacitor/cli'
+
+          const config: CapacitorConfig = {
+            appId: 'com.tanmiyati.yawmiyati',
+            appName: 'يومياتي',
+            webDir: 'www',
+            android: {
+              backgroundColor: '#FAF6EF',
+            },
+          }
+
+          CFGEOF
+          npx cap add android
+
+      - name: Configure the Android project and generate icons
+        run: |
+          python3 -m pip install --quiet --disable-pip-version-check pillow
+          cat > /tmp/android_setup.py <<'PYEOF'
+          #!/usr/bin/env python3
+          """Configures the generated Capacitor Android project for يومياتي.
+
+          Run from the repository root after `npx cap add android`.
+          """
+          import os
+          import re
+          import sys
+
+          from PIL import Image, ImageDraw
+
+          CREAM = (250, 246, 239, 255)
+          TERRACOTTA = (184, 92, 56, 255)
+          ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "android")
+          if not os.path.isdir(ROOT):
+              ROOT = "android"
+
+          RES = os.path.join(ROOT, "app/src/main/res")
+
+
+          def patch(path, pairs):
+              full = os.path.join(ROOT, path)
+              with open(full, encoding="utf-8") as handle:
+                  text = handle.read()
+              for old, new in pairs:
+                  if old in text:
+                      text = text.replace(old, new)
+              with open(full, "w", encoding="utf-8") as handle:
+                  handle.write(text)
+
+
+          def sub(path, pattern, replacement):
+              full = os.path.join(ROOT, path)
+              with open(full, encoding="utf-8") as handle:
+                  text = handle.read()
+              text = re.sub(pattern, replacement, text, flags=re.M)
+              with open(full, "w", encoding="utf-8") as handle:
+                  handle.write(text)
+
+
+          def book(size, background, radius_ratio, glyph_ratio):
+              """A terracotta book on a cream ground. Transparent when background is None."""
+              scale = 4  # supersample for clean edges
+              canvas = size * scale
+              image = Image.new("RGBA", (canvas, canvas), (0, 0, 0, 0))
+              draw = ImageDraw.Draw(image)
+
+              if background is not None:
+                  radius = int(canvas * radius_ratio)
+                  draw.rounded_rectangle([0, 0, canvas - 1, canvas - 1], radius=radius, fill=background)
+
+              side = canvas * glyph_ratio
+              left = (canvas - side * 0.82) / 2
+              top = (canvas - side) / 2
+              right = left + side * 0.82
+              bottom = top + side
+              draw.rounded_rectangle(
+                  [left, top, right, bottom],
+                  radius=int(side * 0.1),
+                  fill=TERRACOTTA,
+              )
+
+              spine_x = left + side * 0.16
+              draw.line(
+                  [(spine_x, top + side * 0.08), (spine_x, bottom - side * 0.08)],
+                  fill=CREAM,
+                  width=max(2, int(side * 0.055)),
+              )
+              for offset in (0.34, 0.52, 0.7):
+                  y = top + side * offset
+                  draw.line(
+                      [(spine_x + side * 0.12, y), (right - side * 0.1, y)],
+                      fill=CREAM,
+                      width=max(2, int(side * 0.045)),
+                  )
+
+              return image.resize((size, size), Image.LANCZOS)
+
+
+          def write(path, image):
+              full = os.path.join(RES, path)
+              os.makedirs(os.path.dirname(full), exist_ok=True)
+              image.save(full, "PNG")
+              print("icon:", path, image.size)
+
+
+          def main():
+              # SDK levels: minSdk 24, current stable API level for compile and target.
+              patch(
+                  "variables.gradle",
+                  [
+                      ("minSdkVersion = 22", "minSdkVersion = 24"),
+                      ("compileSdkVersion = 34", "compileSdkVersion = 35"),
+                      ("targetSdkVersion = 34", "targetSdkVersion = 35"),
+                  ],
+              )
+
+              # API 35 needs a newer Android Gradle plugin than the Capacitor 6 template ships.
+              patch("build.gradle", [("com.android.tools.build:gradle:8.2.1", "com.android.tools.build:gradle:8.7.3")])
+              sub("gradle/wrapper/gradle-wrapper.properties", r"gradle-8\.2\.1-all\.zip", "gradle-8.9-all.zip")
+
+              # Cream ground behind the adaptive icon, and the app's own colours.
+              patch("app/src/main/res/values/ic_launcher_background.xml", [("#FFFFFF", "#FAF6EF")])
+
+              # RTL layout direction and a status bar that matches the cream theme.
+              styles = os.path.join(RES, "values/styles.xml")
+              with open(styles, encoding="utf-8") as handle:
+                  text = handle.read()
+              if "layoutDirection" not in text:
+                  text = text.replace(
+                      """    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:background">@null</item>""",
+                      """    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:background">@null</item>
+                  <item name="android:layoutDirection">rtl</item>
+                  <item name="android:textDirection">rtl</item>
+                  <item name="android:statusBarColor">#FAF6EF</item>
+                  <item name="android:windowLightStatusBar">true</item>
+                  <item name="android:navigationBarColor">#FAF6EF</item>""",
+                  )
+                  text = text.replace(
+                      """    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:background">@drawable/splash</item>""",
+                      """    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:background">@drawable/splash</item>
+                  <item name="android:statusBarColor">#FAF6EF</item>
+                  <item name="android:navigationBarColor">#FAF6EF</item>
+                  <item name="android:windowLightStatusBar">true</item>""",
+                  )
+              with open(styles, "w", encoding="utf-8") as handle:
+                  handle.write(text)
+
+              # Launcher icons at every density: 48/72/96/144/192 dp, foreground 108dp.
+              densities = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
+              for density, size in densities.items():
+                  write(f"mipmap-{density}/ic_launcher.png", book(size, CREAM, 0.22, 0.56))
+                  write(f"mipmap-{density}/ic_launcher_round.png", book(size, CREAM, 0.5, 0.5))
+                  write(f"mipmap-{density}/ic_launcher_foreground.png", book(int(size * 2.25), None, 0, 0.5))
+
+              # Splash screens: the same cream as the app, so launch never flashes white.
+              for entry in sorted(os.listdir(RES)):
+                  if not entry.startswith("drawable"):
+                      continue
+                  splash = os.path.join(RES, entry, "splash.png")
+                  if not os.path.exists(splash):
+                      continue
+                  with Image.open(splash) as current:
+                      width, height = current.size
+                  Image.new("RGB", (width, height), CREAM[:3]).save(splash, "PNG")
+
+              print("android project configured")
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+          python3 /tmp/android_setup.py
+
+      - name: Sync the web app into the Android project
+        run: npx cap sync android
+
+      - name: Build the debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Collect the APK
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/debug/app-debug.apk out/yawmiyati-debug.apk
+          ls -l out/yawmiyati-debug.apk
+          unzip -l out/yawmiyati-debug.apk | grep -E 'AndroidManifest.xml|classes.dex|resources.arsc' | head -4
+
+      - name: Upload the APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yawmiyati-debug-apk
+          path: out/yawmiyati-debug.apk
+          if-no-files-found: error
+
+      - name: Attach the APK to a release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${ github.run_number }
+          name: yawmiyati APK ${ github.run_number }
+          body: Debug APK built by GitHub Actions from this repository.
+          files: out/yawmiyati-debug.apk
